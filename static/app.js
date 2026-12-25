@@ -65,6 +65,12 @@ function render(force) {
   const missing = [...new Set([...S.unpriced, ...S.day_missing])];
   warn([S.warning && S.warning + ". Showing the last prices I have.",
         missing.length && `No price for ${missing.join(", ")}, so the totals leave ${missing.length > 1 ? "them" : "it"} out.`].filter(Boolean).join(" "));
+  const fills = newFills();
+  if (fills.length) {
+    const ok = document.createElement("button"); ok.className = "link"; ok.textContent = "Dismiss";
+    ok.onclick = () => { store("seenOrders", S.orders.filter(o => o.status !== "open").map(o => o.id)); render(true); };
+    $("#warning").append(" " + fills.map(describeFill).join(" ") + " ", ok);
+  }
   document.title = S.prices_asof ? `${signed(t.total)} · Tradebook` : "Tradebook";
   document.querySelectorAll("[data-tab]").forEach(b => {
     b.setAttribute("aria-selected", b.dataset.tab === tab);
@@ -75,11 +81,31 @@ function render(force) {
   if (tab === "best") renderBest();
   if (tab === "charts") renderCharts();
   // don't redraw the group editor under someone who is typing or dragging
-  if (tab === "allocation" && (force || !(dragging || $("#allocation").contains(document.activeElement)))) renderAllocation();
+  if (tab === "allocation" && (force || !(dragging || (document.activeElement.matches("input, select") && $("#allocation").contains(document.activeElement))))) renderAllocation();
 }
 
+const DO = { buy: "Buy", sell: "Sell", short: "Short", cover: "Cover" };
+const ORDER = { filled: "✓ Filled", cancelled: "Cancelled", expired: "Expired", problem: "✕ Not logged" };
+let pastOrders = false;
+function ordersHtml() {
+  const open = S.orders.filter(o => o.status === "open"), past = S.orders.filter(o => o.status !== "open").sort((a, b) => b.ended - a.ended);
+  const what = o => `<td><b>${esc(o.ticker)}</b></td><td>${DO[o.side]} ${qty(o.qty)}${o.note ? `<br><span class="note">${esc(o.note)}</span>` : ""}</td><td class="n">${price(o.price)}</td>`;
+  const until = o => o.tif === "gtc" ? "Until cancelled" : o.session ? when(Date.parse(o.session + "T12:00") / 1000, false) + " only" : "Next trading day";
+  const table = (heads, rows) => `<div class="scroll"><table><thead><tr>${heads.map(h => `<th class="${["Limit", "Price now", "To go", "Fill price"].includes(h) ? "n" : ""}">${h}</th>`).join("")}</tr></thead><tbody>${rows.join("")}</tbody></table></div>`;
+  return (open.length ? `<h2 class="heading">Limit orders</h2>` + table(["Stock", "Order", "Limit", "Price now", "To go", "Good for", "Placed", ""], open.map(o =>
+      `<tr>${what(o)}<td class="n">${price(o.last)}</td><td class="n">${o.last ? pct((o.price / o.last - 1) * 100) : "–"}</td><td>${until(o)}</td><td class="nowrap">${when(o.placed)}</td>
+      <td class="n"><button class="link" data-focus="o${o.id}" data-cancel="${o.id}">Cancel</button></td></tr>`)) : "") +
+    (past.length ? `<details id="pastorders" ${pastOrders ? "open" : ""}><summary>${past.length} past limit order${past.length > 1 ? "s" : ""}</summary>` +
+      table(["Stock", "Order", "Limit", "Fill price", "Result", "When"], past.map(o =>
+        `<tr>${what(o)}<td class="n">${price(o.fill_price)}</td><td>${ORDER[o.status]}${o.reason ? `<br><span class="muted">Price hit, but ${esc(o.reason)}</span>` : ""}</td><td class="nowrap">${when(o.ended)}</td></tr>`)) + `</details>` : "");
+}
+// fills stay announced until dismissed, so ones that happened while the app was closed aren't missed
+const newFills = () => { const seen = store("seenOrders") || []; return S.orders.filter(o => ["filled", "problem"].includes(o.status) && !seen.includes(o.id)); };
+const describeFill = o => o.status === "filled" ? `Limit order filled: ${SIDE[o.side].toLowerCase()} ${qty(o.qty)} ${o.ticker} at ${price(o.fill_price)}, ${when(o.ended)}.`
+  : `Your ${o.ticker} limit order hit its price but wasn't logged: ${o.reason}.`;
+
 function renderLog() {
-  if (!S.positions.length) { $("#log").innerHTML = `<p class="empty">Your trades will show up here. Enter your first one above.</p>`; return; }
+  if (!S.positions.length) { $("#log").innerHTML = ordersHtml() + `<p class="empty">Your trades will show up here. Enter your first one above.</p>`; return; }
   if (!opened) opened = new Set(S.positions.filter(p => !p.closed).map(p => p.id));
   const focus = document.activeElement?.dataset?.focus;
   const row = p => {
@@ -95,7 +121,7 @@ function renderLog() {
   };
   const table = (title, list, heads) => list.length ? `<h2 class="heading">${title}</h2><div class="scroll"><table><thead><tr>${heads.map((h, i) =>
     `<th class="${i && h !== "Dates" ? "n" : ""}">${h}</th>`).join("")}</tr></thead><tbody>${list.map(row).join("")}</tbody></table></div>` : "";
-  $("#log").innerHTML =
+  $("#log").innerHTML = ordersHtml() +
     table("Open", S.positions.filter(p => !p.closed), ["Stock", "Shares", "Avg cost", "Price", "Cap gains", "Dividends", "Total P&amp;L", "Return", "Adds and trims"]) +
     table("Closed", S.positions.filter(p => p.closed), ["Stock", "Dates", "Cap gains", "Dividends", "Total P&amp;L", "Return", "Adds and trims"]);
   if (focus) document.querySelector(`[data-focus="${focus}"]`)?.focus({ preventScroll: true });
@@ -105,11 +131,19 @@ const thesesFor = p => {
   const mine = S.positions.filter(q => q.ticker === p.ticker).sort((a, b) => a.opened - b.opened), i = mine.indexOf(p);
   return S.theses.filter(t => t.ticker === p.ticker && (i === 0 || t.ts >= p.opened) && (!mine[i + 1] || t.ts < mine[i + 1].opened));
 };
+// when this purchase's gains become long-term, given the account the stock is in
+const taxCell = (l, p) => {
+  if (!l.left) return "";
+  const account = S.accounts.find(a => a.id === S.account_members[p.ticker]);
+  if (account && !account.taxable) return `<span class="muted" title="In ${esc(account.name)}, so capital gains tax doesn't apply">Retirement</span>`;
+  if (p.dir < 0) return `<span class="muted" title="Gains on shorts are generally short-term">Short-term</span>`;
+  return l.long_term ? `<b title="Since ${new Date(l.long_term_from * 1000).toLocaleDateString()}">✓ Long-term</b>` : when(l.long_term_from, false);
+};
 const thesisRow = t => `<tr><td>${S.theses.find(o => o.ticker === t.ticker) === t ? "Thesis" : "Thesis edited"}</td><td class="nowrap">${when(t.ts)}</td>
-  <td colspan="5" class="prose">${esc(t.text)}</td><td class="n"><button class="link" data-focus="t${t.id}" data-thesis="${esc(t.ticker)}">Edit</button></td></tr>`;
-const legs = p => `<tr class="legs"><td colspan="9"><table><thead><tr><th>Trade</th><th>When</th><th class="n">Shares</th><th class="n">Price</th><th class="n">Locked in</th><th>Good trade?</th><th>Why</th><th></th></tr></thead><tbody>${
+  <td colspan="6" class="prose">${esc(t.text)}</td><td class="n"><button class="link" data-focus="t${t.id}" data-thesis="${esc(t.ticker)}">Edit</button></td></tr>`;
+const legs = p => `<tr class="legs"><td colspan="9"><table><thead><tr><th>Trade</th><th>When</th><th class="n">Shares</th><th class="n">Price</th><th>Long-term from</th><th class="n">Locked in</th><th>Good trade?</th><th>Why</th><th></th></tr></thead><tbody>${
   [...p.legs, ...thesesFor(p)].sort((a, b) => a.ts - b.ts).map(l => !l.kind ? thesisRow(l) : `<tr><td>${KIND[l.kind]}</td><td class="nowrap">${when(l.ts, l.has_time)}</td>
-    <td class="n">${"buy cover".includes(l.side) ? "+" : "−"}${qty(l.qty)}</td><td class="n">${price(l.price)}</td><td class="n">${l.realized == null ? "" : pnl(l.realized)}</td>
+    <td class="n">${"buy cover".includes(l.side) ? "+" : "−"}${qty(l.qty)}</td><td class="n">${price(l.price)}</td><td class="nowrap">${taxCell(l, p)}</td><td class="n">${l.realized == null ? "" : pnl(l.realized)}</td>
     <td>${verdict(l)}</td><td>${esc(l.why)}${l.fee ? ` <span class="muted">(fee ${usd(l.fee)})</span>` : ""}${l.note ? `<br><span class="note">${esc(l.note)}</span>` : ""}</td>
     <td class="n"><button class="link" data-focus="e${l.id}" data-edit="${l.id}">Edit</button><button class="link" data-focus="d${l.id}" data-del="${l.id}">Delete</button></td></tr>`).join("")
 }</tbody></table>${p.payouts.length ? `<p class="payouts muted">Dividends by ex-date: ${p.payouts.map(d => `${when(d.ts, false)} ${signed(d.amount)}`).join(" · ")}</p>` : ""}${
@@ -295,13 +329,20 @@ function tip(e, text) {
 }
 
 // ---------- allocation ----------
+// The same editor sorts stocks into the user's own groups or into accounts.
+let sortBy = store("sortBy") || "groups";
+const SORT = {
+  groups: { label: "My groups", none: "Ungrouped", one: "group", add: "New group", members: "/api/members" },
+  accounts: { label: "Accounts", none: "No account set", one: "account", add: "New account", members: "/api/account-members" },
+};
 function renderAllocation() {
+  const sort = SORT[sortBy], list = S[sortBy], inGroup = sortBy === "groups" ? S.members : S.account_members;
   const held = S.positions.filter(p => !p.closed), root = $("#allocation");
   const sum = a => a.reduce((s, p) => s + (p.value || 0), 0);
   const total = sum(held), share = v => total ? v / total * 100 : 0;
-  const groups = S.groups.map(g => ({ ...g, fill: g.color == null ? "var(--none)" : `var(--c${g.color})`, items: held.filter(p => S.members[p.ticker] === g.id) }));
-  const loose = held.filter(p => !(p.ticker in S.members));
-  if (loose.length || !groups.length) groups.push({ id: null, name: "Ungrouped", fill: "var(--none)", items: loose });
+  const groups = list.map(g => ({ ...g, fill: g.color == null ? "var(--none)" : `var(--c${g.color})`, items: held.filter(p => inGroup[p.ticker] === g.id) }));
+  const loose = held.filter(p => !(p.ticker in inGroup));
+  if (loose.length || !groups.length) groups.push({ id: null, name: sort.none, fill: "var(--none)", items: loose });
   groups.forEach(g => { g.items.sort((a, b) => (b.value || 0) - (a.value || 0)); g.value = sum(g.items); });
 
   // donut
@@ -313,27 +354,31 @@ function renderAllocation() {
     const d = `M${pt(R, a)}A${R},${R} 0 ${big} 1 ${pt(R, b)}L${pt(r, b)}A${r},${r} 0 ${big} 0 ${pt(r, a)}Z`;
     a = b; return `<path d="${d}" style="fill:${g.fill}" data-slice="${i}"/>`;
   }).join("");
-  const options = id => S.groups.map(g => `<option value="${g.id}" ${g.id === id ? "selected" : ""}>${esc(g.name)}</option>`).join("");
+  const options = id => list.map(g => `<option value="${g.id}" ${g.id === id ? "selected" : ""}>${esc(g.name)}</option>`).join("");
   const top = Math.max(1, ...held.map(p => share(p.value || 0)));
   const label = groups.filter(g => g.value).map(g => `${g.name} ${share(g.value).toFixed(1)}%`).join(", ");
-  root.innerHTML = `<div class="alloc">
+  root.innerHTML = `<div class="bar"><div class="seg" role="group" aria-label="Sort stocks by">${Object.entries(SORT).map(([k, v]) =>
+    `<button data-sort="${k}" aria-pressed="${k === sortBy}">${v.label}</button>`).join("")}</div>
+    ${sortBy === "accounts" ? `<span class="muted">Sets “Long-term from” in the Log. Stocks with no account are treated as taxable.</span>` : ""}</div>
+  <div class="alloc">
     <div class="donut">${total ? `<svg width="300" height="300" role="img" aria-label="Allocation: ${esc(label)}">${slices}
       <text x="150" y="150" class="mid" text-anchor="middle">${usd(total, 0)}</text><text x="150" y="170" text-anchor="middle">invested</text></svg>` : `<p class="empty">No open positions with a price yet.</p>`}
       ${held.some(p => p.dir < 0) ? `<p class="muted">Shorts count at their full market value.</p>` : ""}</div>
     <div>${groups.map(g => `<div class="group" data-group="${g.id ?? ""}">
       <div class="group-head"><i class="swatch" style="background:${g.fill}"></i>
-        ${g.id == null ? `<span class="name">Ungrouped</span>` : `<input value="${esc(g.name)}" aria-label="Group name" data-rename="${g.id}">`}
+        ${g.id == null ? `<span class="name">${sort.none}</span>` : `<input value="${esc(g.name)}" aria-label="Name" maxlength="40" data-rename="${g.id}">`}
+        ${sortBy === "accounts" && g.id != null ? `<select aria-label="Tax type for ${esc(g.name)}" data-tax="${g.id}"><option value="1">Taxable</option><option value="" ${g.taxable ? "" : "selected"}>Retirement</option></select>` : ""}
         <b class="n">${share(g.value).toFixed(1)}%</b><span class="n">${usd(g.value, 0)}</span>
         ${g.id == null ? "" : `<button class="link" data-delgroup="${g.id}">Delete</button>`}</div>
       ${g.items.map(p => `<div class="member" draggable="true" data-ticker="${esc(p.ticker)}">
         <span>${esc(p.ticker)}${p.dir < 0 ? " <span class=muted>short</span>" : ""}</span>
         <span class="track"><i style="width:${share(p.value || 0) / top * 100}%;background:${g.fill}"></i></span>
         <span class="n">${p.value == null ? "–" : share(p.value).toFixed(1) + "%"}</span><span class="n">${p.value == null ? "no price" : usd(p.value, 0)}</span>
-        <select aria-label="Group for ${esc(p.ticker)}" data-move="${esc(p.ticker)}"><option value="">Ungrouped</option>${options(g.id)}<option value="new">New group…</option></select></div>`).join("")
+        <select aria-label="Move ${esc(p.ticker)}" data-move="${esc(p.ticker)}"><option value="">${sort.none}</option>${options(g.id)}<option value="new">${sort.add}…</option></select></div>`).join("")
         || `<p class="muted" style="margin:4px 0 2px 28px">${g.id == null ? "Nothing here" : "Drag a stock here"}</p>`}
     </div>`).join("")}
-    <form id="newgroup"><input name="name" placeholder="New group name" aria-label="New group name" required maxlength="40"><button>Add group</button></form>
-    <p class="muted">Drag stocks between groups, or use the menu beside each one.</p><p class="error" id="grouperr" role="alert"></p></div></div>`;
+    <form id="newgroup"><input name="name" placeholder="${sort.add} name${sortBy === "accounts" ? ", such as Roth IRA (use a nickname, not a number)" : ""}" aria-label="${sort.add} name" required maxlength="40"><button>Add ${sort.one}</button></form>
+    <p class="muted">Drag stocks between ${sort.one}s, or use the menu beside each one.</p><p class="error" id="grouperr" role="alert"></p></div></div>`;
   root.querySelectorAll("[data-slice]").forEach(el => {
     const g = groups[el.dataset.slice];
     el.onpointermove = e => tip(e, `${g.name}: ${share(g.value).toFixed(1)}%, ${usd(g.value, 0)}\n` + g.items.filter(p => p.value).map(p => `${p.ticker} ${share(p.value).toFixed(1)}%`).join("\n"));
@@ -357,17 +402,23 @@ $("#entry").onsubmit = async e => {
   try {
     const d = await api("POST", "/api/trades", { text: text.value });
     S = d;
-    if (opened) d.added.forEach(a => { const p = S.positions.find(p => p.legs.some(l => l.id === a.id)); if (p) opened.add(p.id); });
+    if (opened) d.added.filter(a => a.id).forEach(a => { const p = S.positions.find(p => p.legs.some(l => l.id === a.id)); if (p) opened.add(p.id); });
     render(true);
     text.value = ""; grow();
-    msg.textContent = d.added.map(a => `${SIDE[a.side]} ${qty(a.qty)} ${a.ticker} at ${price(a.price)}, ${when(a.ts, a.has_time)}`).concat(d.notes).join("\n");
+    msg.textContent = d.added.map(a => a.order ? `Limit order placed: ${DO[a.side].toLowerCase()} ${qty(a.qty)} ${a.ticker} at ${price(a.price)}, ${a.order === "gtc" ? "good til cancelled" : "good for one trading day"}` : `${SIDE[a.side]} ${qty(a.qty)} ${a.ticker} at ${price(a.price)}, ${when(a.ts, a.has_time)}`).concat(d.notes).join("\n");
     refresh();
   } catch (err) { msg.className = "error"; msg.textContent = err.message; }
   button.disabled = false; text.focus();
 };
 
+$("#log").addEventListener("toggle", e => { if (e.target.id === "pastorders") pastOrders = e.target.open; }, true);
 $("#log").onclick = async e => {
-  const { edit, del, thesis } = e.target.dataset;
+  const { edit, del, thesis, cancel } = e.target.dataset;
+  if (cancel) {
+    const o = S.orders.find(o => o.id == cancel);
+    if (confirm(`Cancel “${DO[o.side]} ${qty(o.qty)} ${o.ticker} at ${price(o.price)}”?`)) change("DELETE", "/api/orders/" + cancel).catch(err => alert(err.message));
+    return;
+  }
   if (thesis) return editThesis(thesis);
   const find = id => S.positions.flatMap(p => p.legs).find(l => l.id == id);
   if (edit) return openEdit(find(edit));
@@ -420,19 +471,21 @@ $("#closed").onchange = renderCharts;
 let resizing; addEventListener("resize", () => { clearTimeout(resizing); resizing = setTimeout(() => S && tab === "charts" && renderCharts(), 150); });
 
 const alloc = $("#allocation");
-alloc.onsubmit = e => { e.preventDefault(); groupChange("POST", "/api/groups", { name: e.target.elements.name.value }); };
+alloc.onsubmit = e => { e.preventDefault(); groupChange("POST", "/api/" + sortBy, { name: e.target.elements.name.value }); };
 alloc.onkeydown = e => { if (e.key === "Enter" && e.target.dataset.rename) e.target.blur(); };
 alloc.onchange = e => {
-  const { rename, move } = e.target.dataset, v = e.target.value;
-  if (rename) groupChange("PUT", "/api/groups/" + rename, { name: v });
+  const { rename, move, tax } = e.target.dataset, v = e.target.value;
+  if (rename) groupChange("PUT", `/api/${sortBy}/${rename}`, { name: v });
+  if (tax) groupChange("PUT", "/api/accounts/" + tax, { taxable: !!v });
   if (move && v === "new") {
-    const name = prompt("Name for the new group");
-    name ? groupChange("POST", "/api/groups", { name, ticker: move }) : renderAllocation();
-  } else if (move) groupChange("PUT", "/api/members", { ticker: move, group_id: v ? +v : null });
+    const name = prompt(`Name for the new ${SORT[sortBy].one}`);
+    name ? groupChange("POST", "/api/" + sortBy, { name, ticker: move }) : renderAllocation();
+  } else if (move) groupChange("PUT", SORT[sortBy].members, { ticker: move, group_id: v ? +v : null });
 };
 alloc.onclick = e => {
-  const id = e.target.dataset.delgroup;
-  if (id && confirm("Delete this group? Its stocks move to Ungrouped.")) groupChange("DELETE", "/api/groups/" + id);
+  const { delgroup: id, sort } = e.target.dataset;
+  if (sort) { sortBy = sort; store("sortBy", sort); renderAllocation(); alloc.querySelector(`[data-sort=${sort}]`).focus({ preventScroll: true }); }
+  if (id && confirm(`Delete this ${SORT[sortBy].one}? Its stocks move to “${SORT[sortBy].none}”.`)) groupChange("DELETE", `/api/${sortBy}/${id}`);
 };
 alloc.ondragstart = e => { dragging = e.target.dataset?.ticker || null; if (dragging) e.dataTransfer.setData("text/plain", dragging); };
 alloc.ondragend = () => { dragging = null; alloc.querySelectorAll(".over").forEach(x => x.classList.remove("over")); };
@@ -443,7 +496,7 @@ alloc.ondragover = e => {
 alloc.ondrop = e => {
   const g = e.target.closest(".group"); if (!g || !dragging) return;
   e.preventDefault(); const ticker = dragging; dragging = null;
-  groupChange("PUT", "/api/members", { ticker, group_id: g.dataset.group ? +g.dataset.group : null });
+  groupChange("PUT", SORT[sortBy].members, { ticker, group_id: g.dataset.group ? +g.dataset.group : null });
 };
 
 refresh();

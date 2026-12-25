@@ -19,7 +19,7 @@
   <p id="warning" class="warning" role="status"></p>
 
   <form id="entry" class="entry">
-    <label for="text">Enter trades, one per line</label>
+    <label for="text">Enter trades or limit orders, one per line</label>
     <div class="entry-row">
       <textarea id="text" rows="1" spellcheck="false" autocomplete="off" placeholder="buy 100 AAPL @ 185.50"></textarea>
       <button class="primary">Add</button>
@@ -30,6 +30,7 @@
         <li><code>buy 100 AAPL @ 185.50</code> also adds to a position you already hold</li>
         <li><code>sell half AAPL @ 190</code>, <code>sell 25% AAPL @ 190</code> or <code>sell all AAPL @ 190</code></li>
         <li><code>short 50 TSLA @ 250</code>, then <code>cover 50 TSLA @ 240</code></li>
+        <li><code>buy 10 AAPL limit 170 gtc</code> is a limit order, good til cancelled. Without <code>gtc</code> it lasts one trading day</li>
         <li><code>buy 10 NVDA @ mkt</code> uses the latest price</li>
         <li>Add a date, time, fee or note: <code>buy 100 AAPL @ 185.50 12/22 9:45am fee 1 # breakout</code></li>
       </ul>

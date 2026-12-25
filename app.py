@@ -14,8 +14,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+import orders
 import prices
-from ledger import EPS, LedgerError, build_positions, day_pnl, mark
+from ledger import EPS, LedgerError, build_positions, day_pnl, long_term_from, mark, num
 from trade_parser import TICKER, ParseError, normalize_ticker, parse_line
 
 HERE = Path(__file__).parent
@@ -34,6 +35,16 @@ CREATE TABLE IF NOT EXISTS groups (
   id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE COLLATE NOCASE, color INTEGER);
 CREATE TABLE IF NOT EXISTS members (
   ticker TEXT PRIMARY KEY, group_id INTEGER NOT NULL REFERENCES groups(id) ON DELETE CASCADE);
+CREATE TABLE IF NOT EXISTS accounts (  -- nicknames typed by the user, never read from broker files
+  id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE COLLATE NOCASE, color INTEGER,
+  taxable INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE IF NOT EXISTS account_members (
+  ticker TEXT PRIMARY KEY, account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE);
+CREATE TABLE IF NOT EXISTS orders (  -- limit orders; status: open, filled, cancelled, expired or problem
+  id INTEGER PRIMARY KEY AUTOINCREMENT, placed REAL NOT NULL, ticker TEXT NOT NULL, side TEXT NOT NULL,
+  qty REAL NOT NULL CHECK (qty > 0), price REAL NOT NULL CHECK (price > 0), fee REAL NOT NULL DEFAULT 0,
+  note TEXT NOT NULL DEFAULT '', tif TEXT NOT NULL CHECK (tif IN ('day','gtc')), status TEXT NOT NULL DEFAULT 'open',
+  session TEXT, checked_to REAL, ended REAL, fill_price REAL, trade_id INTEGER, reason TEXT);
 CREATE TABLE IF NOT EXISTS theses (  -- one row per saved version; edits add rows, never overwrite
   id INTEGER PRIMARY KEY AUTOINCREMENT, ticker TEXT NOT NULL, ts REAL NOT NULL, text TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS dividends (  -- from Yahoo, kept so the log still works offline
@@ -116,18 +127,26 @@ def load_dividends():
 
 
 def state(refresh=False):
+    order_warning = check_orders() if refresh else None
     with db() as con:
+        order_rows = [dict(r) for r in con.execute("SELECT * FROM orders ORDER BY placed DESC, id DESC")]
         by_ticker = trades_by_ticker(con)
         groups = [dict(r) for r in con.execute("SELECT * FROM groups ORDER BY id")]
         theses = [dict(r) for r in con.execute("SELECT * FROM theses ORDER BY ts, id")]
         members = {r["ticker"]: r["group_id"] for r in con.execute("SELECT * FROM members")}
+        accounts = [dict(r) for r in con.execute("SELECT * FROM accounts ORDER BY id")]
+        account_members = {r["ticker"]: r["account_id"] for r in con.execute("SELECT * FROM account_members")}
     if refresh:
         update_dividends(by_ticker)
     divs = load_dividends()
     built = {t: build_positions(ts, divs.get(t, ())) for t, ts in by_ticker.items()}
     open_ = {t for t, ps in built.items() if ps and not ps[-1]["closed"]}
     recent = {t for t, ts in by_ticker.items() if ts[-1]["ts"] > time.time() - 5 * 86400}
-    warning = prices.refresh(open_ | recent) if refresh else None
+    waiting = {o["ticker"] for o in order_rows if o["status"] == "open"}
+    warning = (prices.refresh(open_ | recent | waiting) or order_warning) if refresh else None
+    for o in order_rows:
+        q = prices.quote(o["ticker"])
+        o["last"] = q["price"] if q else None
 
     positions = []
     for t, ps in built.items():
@@ -135,6 +154,10 @@ def state(refresh=False):
         for p in ps:
             m = mark(p, q["price"] if q else None)
             m["id"] = p["legs"][0]["id"]
+            for leg in m["legs"]:
+                if leg["left"] > EPS:
+                    first = long_term_from(date.fromtimestamp(leg["ts"]))
+                    leg["long_term_from"], leg["long_term"] = midnight(first), date.today() >= first
             positions.append(m)
     positions.sort(key=lambda p: (p["closed"] is not None, -(p["closed"] or p["legs"][-1]["ts"])))
 
@@ -155,7 +178,7 @@ def state(refresh=False):
     real = sum(p["realized"] for p in positions)
     paid = sum(p["dividends"] for p in positions)
     asof = [prices.quote(t)["ts"] for t in open_ if prices.quote(t)]
-    return dict(positions=positions, groups=groups, members=members, theses=theses, warning=warning,
+    return dict(positions=positions, groups=groups, members=members, accounts=accounts, account_members=account_members, theses=theses, orders=order_rows, warning=warning,
                 totals=dict(total=real + unreal + paid, realized=real, unrealized=unreal, dividends=paid,
                             day=day if session else None,
                             session=session.isoformat() if session else None),
@@ -181,6 +204,104 @@ def chart(ticker, rng):
     return dict(ticker=ticker, range=rng, points=points)
 
 
+# ---------- limit orders ----------
+
+ORDER_IDLE = 600  # outside market hours, nothing can fill, so check less often
+_orders_checked = {}
+
+
+def check_orders():
+    """Fills or expires open orders from the prices since they were last checked. Returns a warning or None."""
+    with db() as con:
+        waiting = [dict(r) for r in con.execute("SELECT * FROM orders WHERE status='open'")]
+    now = time.time()
+    due = [o for o in waiting if prices.market_hours() or "-" in o["ticker"]
+           or now - _orders_checked.get(o["id"], 0) > ORDER_IDLE]
+    if not due:
+        return None
+    since = {}
+    for o in due:
+        since[o["ticker"]] = min(since.get(o["ticker"], now), o["checked_to"] or o["placed"])
+    bars = prices.bars_since(since)
+    found = []
+    for o in due:
+        if o["ticker"] in bars:
+            found.append((o, orders.match(o, bars[o["ticker"]], now)))
+            _orders_checked[o["id"]] = now
+    found.sort(key=lambda f: (f[1].get("ts", 0), f[0]["id"]))  # log fills in the order they happened
+    for o, r in found:
+        with write_lock:
+            finish_order(o, r, now)
+    missing = sorted({o["ticker"] for o in due} - set(bars))
+    return f"Couldn't check limit orders for {', '.join(missing)}" if missing else None
+
+
+def finish_order(o, r, now):
+    trade_id = reason = None
+    status = r["status"]
+    if status == "filled":
+        note = "Limit order, estimated fill" + (f". {o['note']}" if o["note"] else "")
+        try:
+            with db() as con:
+                if not still_open(con, o):
+                    return
+                trade_id = con.execute("INSERT INTO trades (ts,has_time,ticker,side,qty,price,fee,note) VALUES (?,1,?,?,?,?,?,?)",
+                                       (r["ts"], o["ticker"], o["side"], o["qty"], r["price"], o["fee"], note)).lastrowid
+                check(con, o["ticker"])
+                con.execute("UPDATE orders SET status='filled', ended=?, fill_price=?, session=?, trade_id=? WHERE id=?",
+                            (r["ts"], r["price"], r["session"], trade_id, o["id"]))
+            return
+        except LedgerError as e:  # the trade was rolled back
+            status, reason = "problem", str(e)
+    with db() as con:
+        if still_open(con, o):
+            con.execute("UPDATE orders SET status=?, session=?, checked_to=?, ended=?, fill_price=?, reason=? WHERE id=?",
+                        (status, r.get("session"), r.get("checked_to", o["checked_to"]),
+                         None if status == "open" else r.get("ts") or orders.close_of(r["session"]),
+                         r.get("price"), reason, o["id"]))
+
+
+def still_open(con, o):  # another tab may have filled it, or it was just cancelled
+    return con.execute("SELECT 1 FROM orders WHERE id=? AND status='open'", (o["id"],)).fetchone()
+
+
+def place_order(con, p):
+    """Saves a limit order after checking it against the current position, as a broker would."""
+    t, side = p["ticker"], p["side"]
+    ps = build_positions(trades_by_ticker(con, t).get(t, []))
+    pos = ps[-1] if ps and not ps[-1]["closed"] else None
+    if pos and side not in (("buy", "sell") if pos["dir"] == 1 else ("short", "cover")):
+        raise UserError(f"you are {'long' if pos['dir'] == 1 else 'short'} {t}, so that order doesn't fit")
+    if side in ("sell", "cover"):
+        held = pos["qty"] if pos else 0
+        if held <= EPS:
+            raise UserError(f"you don't have any {t} to {side}")
+        tied = con.execute("SELECT COALESCE(SUM(qty),0) FROM orders WHERE status='open' AND ticker=? AND side=?",
+                           (t, side)).fetchone()[0]
+        if p["qty"] is None:
+            p["qty"] = part_of(held, p["fraction"])
+        if p["qty"] > held - tied + EPS:
+            raise UserError(f"you have {num(held)} {t}" + (f", with {num(tied)} already in other open orders" if tied else "")
+                            + f", so you can't {side} {num(p['qty'])}")
+    placed = p["ts"] if p["has_time"] else midnight(date.fromtimestamp(p["ts"]))
+    con.execute("INSERT INTO orders (placed,ticker,side,qty,price,fee,note,tif) VALUES (?,?,?,?,?,?,?,?)",
+                (placed, t, side, p["qty"], p["price"], p["fee"], p["note"], p["order"]))
+
+
+def part_of(held, fraction):
+    q = held * fraction
+    if fraction < 1 and abs(held - round(held)) < EPS and q >= 1:
+        q = math.floor(q + 0.5)  # whole-share holdings stay whole
+    return min(q, held)
+
+
+def cancel_order(oid):
+    with write_lock, db() as con:
+        if not con.execute("UPDATE orders SET status='cancelled', ended=? WHERE id=? AND status='open'",
+                           (time.time(), oid)).rowcount:
+            raise UserError("That order is no longer open")
+
+
 # ---------- writing ----------
 
 def add_trades(text):
@@ -196,12 +317,19 @@ def add_trades(text):
             raise UserError((f"Line {i}: " if len(lines) > 1 else "") + str(e))
     with db() as con:
         known = {r[0] for r in con.execute("SELECT DISTINCT ticker FROM trades")}
-    fresh = {p["ticker"] for _, _, p in parsed if p["ticker"] not in known or p["price"] is None}
+    fresh = {p["ticker"] for _, _, p in parsed if p["ticker"] not in known or p["price"] is None or p["order"]}
     prices.refresh(fresh)
     with write_lock, db() as con:
         for i, line, p in parsed:
             t = p["ticker"]
             try:
+                if p["order"]:
+                    place_order(con, p)
+                    added.append(p)
+                    q = prices.quote(t)
+                    if q and (q["price"] <= p["price"] if p["side"] in ("buy", "cover") else q["price"] >= p["price"]):
+                        notes.append(f"{t} is at ${q['price']:,.2f}, so this should fill as soon as the market is open.")
+                    continue
                 if p["price"] is None:
                     q = prices.quote(t)
                     if not q:
@@ -213,10 +341,7 @@ def add_trades(text):
                     held = ps[-1]["qty"] if ps else 0
                     if held <= EPS:
                         raise UserError(f"you don't hold any {t} at that point")
-                    q = held * p["fraction"]
-                    if p["fraction"] < 1 and abs(held - round(held)) < EPS and q >= 1:
-                        q = math.floor(q + 0.5)  # whole-share holdings stay whole
-                    p["qty"] = min(q, held)
+                    p["qty"] = part_of(held, p["fraction"])
                 cur = con.execute("INSERT INTO trades (ts,has_time,ticker,side,qty,price,fee,note) VALUES (?,?,?,?,?,?,?,?)",
                                   (p["ts"], p["has_time"], t, p["side"], p["qty"], p["price"], p["fee"], p["note"]))
                 check(con, t)
@@ -289,40 +414,59 @@ def delete_thesis(tid):
         con.execute("DELETE FROM theses WHERE id=?", (tid,))
 
 
-def save_group(b, gid=None):
+# Stocks can be sorted two ways that work alike: the user's own groups, and accounts.
+SORTS = {"groups": ("groups", "members", "group_id"), "accounts": ("accounts", "account_members", "account_id")}
+
+
+def save_group(sort, b, gid=None):
+    table, _, _ = SORTS[sort]
+    what = "account" if sort == "accounts" else "group"
     name = str(b.get("name", "")).strip()
-    if not name or name.lower() == "ungrouped":
-        raise UserError("Give the group a name")
+    if "name" in b or gid is None:
+        if not name or name.lower() in ("ungrouped", "no account set"):
+            raise UserError(f"Give the {what} a name")
     with write_lock, db() as con:
         try:
             if gid is None:
-                used = {r[0] for r in con.execute("SELECT color FROM groups")}
+                used = {r[0] for r in con.execute(f"SELECT color FROM {table}")}
                 color = next((i for i in range(MAX_COLORS) if i not in used), None)
-                gid = con.execute("INSERT INTO groups (name,color) VALUES (?,?)", (name, color)).lastrowid
-            else:
-                con.execute("UPDATE groups SET name=? WHERE id=?", (name, gid))
+                gid = con.execute(f"INSERT INTO {table} (name,color) VALUES (?,?)", (name, color)).lastrowid
+            elif name:
+                con.execute(f"UPDATE {table} SET name=? WHERE id=?", (name, gid))
         except sqlite3.IntegrityError:
-            raise UserError(f"There's already a group called {name}")
+            raise UserError(f"There's already {'an' if what == 'account' else 'a'} {what} called {name}")
+        if sort == "accounts" and "taxable" in b:
+            con.execute("UPDATE accounts SET taxable=? WHERE id=?", (1 if b["taxable"] else 0, gid))
         if b.get("ticker"):
-            put_member(con, b["ticker"], gid)
+            put_member(con, sort, b["ticker"], gid)
 
 
-def put_member(con, ticker, gid):
-    con.execute("DELETE FROM members WHERE ticker=?", (ticker,))
+def put_member(con, sort, ticker, gid):
+    table, members, column = SORTS[sort]
+    con.execute(f"DELETE FROM {members} WHERE ticker=?", (ticker,))
     if gid is not None:
-        if not con.execute("SELECT 1 FROM groups WHERE id=?", (gid,)).fetchone():
+        if not con.execute(f"SELECT 1 FROM {table} WHERE id=?", (gid,)).fetchone():
             raise UserError("That group no longer exists")
-        con.execute("INSERT INTO members VALUES (?,?)", (ticker, gid))
+        con.execute(f"INSERT INTO {members} (ticker, {column}) VALUES (?,?)", (ticker, gid))
 
 
-def assign(b):
+def assign(sort, b):
     with write_lock, db() as con:
-        put_member(con, str(b["ticker"]), b.get("group_id"))
+        put_member(con, sort, str(b["ticker"]), b.get("group_id"))
 
 
-def delete_group(gid):
+def delete_group(sort, gid):
     with write_lock, db() as con:
-        con.execute("DELETE FROM groups WHERE id=?", (gid,))
+        con.execute(f"DELETE FROM {SORTS[sort][0]} WHERE id=?", (gid,))
+
+
+def prepare_db():
+    with db() as con:
+        first = not con.execute("SELECT 1 FROM sqlite_master WHERE name='accounts'").fetchone()
+        con.executescript(SCHEMA)
+        if first:
+            con.executemany("INSERT INTO accounts (name,color,taxable) VALUES (?,?,?)",
+                            [("Taxable", 0, 1), ("Retirement", 1, 0)])
 
 
 # ---------- web server ----------
@@ -385,12 +529,14 @@ class Handler(BaseHTTPRequestHandler):
             case ("POST", "trades", False): extra = add_trades(body.get("text", ""))
             case ("PUT", "trades", True): edit_trade(rid, body)
             case ("DELETE", "trades", True): delete_trade(rid)
+            case ("DELETE", "orders", True): cancel_order(rid)
             case ("POST", "theses", False): extra = save_thesis(body)
             case ("DELETE", "theses", True): delete_thesis(rid)
-            case ("POST", "groups", False): save_group(body)
-            case ("PUT", "groups", True): save_group(body, rid)
-            case ("DELETE", "groups", True): delete_group(rid)
-            case ("PUT", "members", False): assign(body)
+            case ("POST", "groups" | "accounts", False): save_group(kind, body)
+            case ("PUT", "groups" | "accounts", True): save_group(kind, body, rid)
+            case ("DELETE", "groups" | "accounts", True): delete_group(kind, rid)
+            case ("PUT", "members", False): assign("groups", body)
+            case ("PUT", "account-members", False): assign("accounts", body)
             case _: return self.reply(404, {"error": "Not found"})
         self.reply(200, dict(state(), **extra))
 
@@ -412,8 +558,7 @@ def main():
             webbrowser.open(address)
         return
     backup()
-    with db() as con:
-        con.executescript(SCHEMA)
+    prepare_db()
     print(f"Tradebook is running at {address}\nClose this window to stop it.")
     if show:
         webbrowser.open(address)

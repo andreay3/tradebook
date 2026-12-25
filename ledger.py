@@ -9,6 +9,8 @@ A "position" runs from flat to flat. Every trade in it is graded:
 Dividends count in all of these. They go to the shares held before the ex-dividend date
 (shorts pay them), and show up on that date rather than when the cash arrives.
 """
+from datetime import date, timedelta
+
 EPS = 1e-9
 
 
@@ -100,6 +102,16 @@ def build_positions(trades, dividends=()):
         if pos:
             _pay(pos, d)
     return positions
+
+
+def long_term_from(bought):
+    """First day a sale counts as long-term in the US: the holding period starts the day after
+    buying and must run for more than a year."""
+    start = bought + timedelta(days=1)
+    try:
+        return start.replace(year=start.year + 1)
+    except ValueError:  # Feb 29
+        return date(start.year + 1, 3, 1)
 
 
 def avg_cost(pos):

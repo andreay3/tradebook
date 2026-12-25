@@ -116,3 +116,5 @@ p.prose { margin: 8px 0; }
 #thesisform { margin-bottom: 20px; } #thesisform .bar { margin-bottom: 10px; }
 #ttext { display: block; width: 100%; resize: vertical; overflow: auto; font: inherit; margin-bottom: 10px; }
 .old { border-top: 1px solid var(--line); margin-top: 8px; padding-top: 8px; }
+.group-head select { padding: 3px 6px; }
+#log details { margin: 10px 0 0; } #log details + .heading { margin-top: 28px; }

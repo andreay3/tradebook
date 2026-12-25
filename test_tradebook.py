@@ -1,7 +1,8 @@
 import unittest
-from datetime import datetime
+from datetime import date, datetime
+from orders import ET, match
 from prices import latest, without_glitches
-from ledger import LedgerError, build_positions, day_pnl, mark
+from ledger import LedgerError, build_positions, day_pnl, long_term_from, mark
 from trade_parser import ParseError, parse_line
 
 NOW = datetime(2026, 12, 24, 15, 0)
@@ -44,6 +45,47 @@ class Parse(unittest.TestCase):
                 self.p(s)
 
 
+class Orders(unittest.TestCase):
+    def test_parse(self):
+        for s, tif in (("buy 100 AAPL limit 180 gtc", "gtc"), ("limit buy 100 AAPL @ 180 good til cancelled", "gtc"),
+                       ("buy limit 100 AAPL 180 good-until-canceled", "gtc"), ("buy 100 AAPL @ $180 GTC", "gtc"),
+                       ("buy 100 AAPL lmt 180", "day"), ("buy 100 AAPL limit 180 day", "day"),
+                       ("buy 100 AAPL limit $180 day order", "day"), ("buy 100 AAPL @ 180", None)):
+            r = parse_line(s, NOW)
+            self.assertEqual((r["order"], r["ticker"], r["qty"], r["price"]), (tif, "AAPL", 100, 180), s)
+        self.assertEqual(parse_line("buy 10 DAY limit 70", NOW)["ticker"], "DAY")
+        self.assertEqual(parse_line("sell half AAPL limit 200 gtc", NOW)["fraction"], 0.5)
+        for s in ("buy 100 AAPL limit", "buy 100 AAPL limit mkt", "buy 100 AAPL gtc"):
+            with self.assertRaises(ParseError, msg=s):
+                parse_line(s, NOW)
+
+    def run_order(self, side, limit, tif, bars, placed=(22, 10, 0), now=(22, 11, 0), **kw):
+        at = lambda d, h, m: datetime(2026, 12, d, h, m, tzinfo=ET)
+        o = dict(side=side, price=limit, tif=tif, placed=at(*placed).timestamp(), session=None, checked_to=None, **kw)
+        return match(o, [(at(*b[0]), *b[1:]) for b in bars], at(*now).timestamp())
+
+    def test_fill(self):
+        before = ((22, 9, 59), 100, 101, 90)  # dipped before the order existed
+        above = ((22, 10, 1), 100, 101, 96)
+        self.assertEqual(self.run_order("buy", 95, "gtc", [before, above])["status"], "open")
+        r = self.run_order("buy", 95, "gtc", [before, above, ((22, 10, 2), 96, 97, 95)])
+        self.assertEqual((r["status"], r["price"]), ("filled", 95))
+        gap = self.run_order("buy", 95, "gtc", [above, ((23, 9, 30), 92, 93, 91)])
+        self.assertEqual(gap["price"], 92)  # opened below the limit, so it fills cheaper
+        self.assertEqual(self.run_order("sell", 105, "gtc", [((22, 10, 1), 104, 105.5, 104)])["price"], 105)
+        self.assertEqual(self.run_order("short", 105, "gtc", [((22, 10, 1), 107, 108, 104)])["price"], 107)
+        self.assertEqual(self.run_order("cover", 95, "gtc", [((22, 10, 1), 96, 97, 94)])["price"], 95)
+
+    def test_day_order(self):
+        quiet, dip = ((22, 10, 1), 100, 101, 99), ((23, 9, 30), 90, 91, 89)
+        self.assertEqual(self.run_order("buy", 95, "day", [quiet])["status"], "open")
+        self.assertEqual(self.run_order("buy", 95, "day", [quiet, dip], now=(23, 10, 0))["status"], "expired")
+        self.assertEqual(self.run_order("buy", 95, "gtc", [quiet, dip], now=(23, 10, 0))["status"], "filled")
+        # placed after the close: good for the next session
+        late = self.run_order("buy", 95, "day", [quiet, dip], placed=(22, 18, 0), now=(23, 10, 0))
+        self.assertEqual((late["status"], late["session"]), ("filled", "2026-12-23"))
+
+
 class Glitches(unittest.TestCase):
     def bars(self, hour, *ps): return [(datetime(2026, 12, 23, hour, i), p) for i, p in enumerate(ps)]
 
@@ -72,6 +114,11 @@ class Ledger(unittest.TestCase):
         m = mark(pos, None)
         self.assertEqual([l["verdict"] for l in m["legs"]], ["good", "poor", "good"])
         self.assertAlmostEqual(m["total"], 300)
+
+    def test_long_term(self):
+        for bought, first in (((2026, 12, 25), (2027, 12, 26)), ((2025, 12, 31), (2027, 1, 1)),
+                              ((2027, 2, 28), (2028, 3, 1)), ((2028, 2, 28), (2029, 3, 1)), ((2028, 2, 29), (2029, 3, 1))):
+            self.assertEqual(long_term_from(date(*bought)), date(*first))
 
     def test_short(self):
         pos, = build_positions(T(("short", 10, 50), ("cover", 5, 40)))

@@ -120,6 +120,41 @@ def dividends(first_days):
         return out
 
 
+def market_hours():
+    now = datetime.now(ET)
+    return now.weekday() < 5 and 565 <= now.hour * 60 + now.minute <= 990  # 9:25 to 16:30
+
+
+def bars_since(since):
+    """since: {ticker: timestamp}. Regular-hours [(time, open, high, low)] covering each ticker from then on,
+    in the finest detail Yahoo keeps for that long. Leaves out tickers it couldn't get."""
+    now, plans, out = time.time(), {}, {}
+    today = datetime.now(ET).date()
+    for t, ts in since.items():
+        days = (now - ts) / 86400
+        if datetime.fromtimestamp(ts, ET).date() == today:
+            plan = ("1d", "1m")
+        else:
+            plan = next((p for limit, p in ((6, ("5d", "1m")), (28, ("1mo", "5m")), (700, ("2y", "1h"))) if days <= limit),
+                        ("max", "1d"))
+        plans.setdefault(plan, []).append(t)
+    with _lock:
+        for (period, interval), tickers in plans.items():
+            try:
+                df = yf.download(sorted(tickers), period=period, interval=interval, prepost=False, auto_adjust=False,
+                                 progress=False, group_by="column", multi_level_index=True)
+            except Exception:
+                continue
+            for t in tickers:
+                if df is None or "Low" not in df or t not in df["Low"]:
+                    continue
+                d = pd.DataFrame({k: df[k][t] for k in ("Open", "High", "Low")}).dropna()
+                if len(d):
+                    d.index = d.index.tz_localize(ET) if d.index.tz is None else d.index.tz_convert(ET)
+                    out[t] = [(r[0].to_pydatetime(), float(r[1]), float(r[2]), float(r[3])) for r in d.itertuples()]
+    return out
+
+
 def quote(ticker):
     return _quotes.get(ticker)
 

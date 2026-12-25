@@ -12,6 +12,7 @@ FILLER = {"shares", "share", "sh", "shs", "of", "x", "my", "more", "to", "on", "
           "the", "i", "in", "from", "and", "a", "an", "another", "stock", "price"}
 PRICE_WORDS = {"@", "at", "for"}
 MARKET = {"mkt", "market"}
+LIMIT = {"limit", "lmt"}
 NUMBER = re.compile(r"\$?(\d+(?:\.\d*)?|\.\d+)$")
 TICKER = re.compile(r"\$?\^?[A-Za-z][A-Za-z0-9.\-=]{0,14}$")
 
@@ -74,12 +75,16 @@ def _parse_when(text, now):
 
 
 def parse_line(line, now=None):
-    """qty is a number, or None with `fraction` set (sell all / half / 25%). price None = market."""
+    """qty is a number, or None with `fraction` set (sell all / half / 25%). price None = market.
+    order is None for a trade, or "day" / "gtc" for a limit order."""
     now = now or datetime.now()
     text, _, note = line.partition("#")
     text = re.sub(r"(?<=\d),(?=\d{3}\b)", "", text)
     m, text = _take(r"\b(?:fees?|commission)\s*\$?(\d+(?:\.\d+)?)", text)
     fee = float(m[1]) if m else 0.0
+    gtc, text = _take(r"\b(?:gtc|good[ -](?:un)?till?[ -]cancell?ed)\b", text)
+    day, text = _take(r"\bday (?:order|only)\b", text)
+    limit = bool(gtc or day)
     when, has_time, text = _parse_when(text, now)
 
     side = qty = price = fraction = None
@@ -99,6 +104,9 @@ def parse_line(line, now=None):
             want_price = False
         elif re.fullmatch(r"\d+(\.\d+)?%", tok) and fraction is None:
             fraction = float(tok[:-1]) / 100
+        elif low in LIMIT:
+            limit = True
+            want_price = bool(numbers or fraction)  # "buy 100 AAPL limit 180", not "limit buy 100 AAPL"
         elif low in PRICE_WORDS:
             want_price = True
         elif side is None and low in ACTIONS:
@@ -113,6 +121,8 @@ def parse_line(line, now=None):
     tickers = [w for w in words if w.lower() not in FILLER]
     if not tickers:  # real tickers such as ON or A look like filler; accept them in capitals
         tickers = [w for w in words if w.isupper()]
+    if limit and len(tickers) > 1:  # "limit 180 day"; on its own, DAY is a ticker
+        tickers = [w for w in tickers if w.lower() != "day"] or tickers
     if side is None:
         raise ParseError("start with buy, sell, short or cover")
     if not tickers:
@@ -137,6 +147,8 @@ def parse_line(line, now=None):
         price = numbers.pop(0)
     if numbers:
         raise ParseError("too many numbers: use “buy 100 AAPL @ 185.50”")
+    if limit and (market or price is None):
+        raise ParseError("a limit order needs a price: “buy 100 AAPL limit 180 gtc”")
     if price is None and not market:
         raise ParseError("no price found: add “@ 185.50”, or “@ mkt” for the current price")
     if price is not None and price <= 0:
@@ -144,4 +156,5 @@ def parse_line(line, now=None):
     if price is None and (now - when) > timedelta(minutes=5):
         raise ParseError("“mkt” only works for trades made just now")
     return dict(side=side, ticker=normalize_ticker(tickers[0]), qty=qty, fraction=fraction,
-                price=price, fee=fee, note=note.strip(), ts=when.timestamp(), has_time=has_time)
+                price=price, fee=fee, note=note.strip(), ts=when.timestamp(), has_time=has_time,
+                order=("gtc" if gtc else "day") if limit else None)
