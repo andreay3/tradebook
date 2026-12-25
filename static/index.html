@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tradebook</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main>
+  <header>
+    <h1>Tradebook</h1>
+    <div class="status"><span id="asof">Loading prices…</span>
+      <button id="refresh">Refresh</button></div>
+  </header>
+
+  <section id="totals" class="totals" aria-label="Profit and loss"></section>
+  <p id="warning" class="warning" role="status"></p>
+
+  <form id="entry" class="entry">
+    <label for="text">Enter trades, one per line</label>
+    <div class="entry-row">
+      <textarea id="text" rows="1" spellcheck="false" autocomplete="off" placeholder="buy 100 AAPL @ 185.50"></textarea>
+      <button class="primary">Add</button>
+    </div>
+    <p id="msg" role="status"></p>
+    <details><summary>What can I type?</summary>
+      <ul class="help">
+        <li><code>buy 100 AAPL @ 185.50</code> also adds to a position you already hold</li>
+        <li><code>sell half AAPL @ 190</code>, <code>sell 25% AAPL @ 190</code> or <code>sell all AAPL @ 190</code></li>
+        <li><code>short 50 TSLA @ 250</code>, then <code>cover 50 TSLA @ 240</code></li>
+        <li><code>buy 10 NVDA @ mkt</code> uses the latest price</li>
+        <li>Add a date, time, fee or note: <code>buy 100 AAPL @ 185.50 12/22 9:45am fee 1 # breakout</code></li>
+      </ul>
+    </details>
+  </form>
+
+  <nav role="tablist">
+    <button role="tab" data-tab="log">Log</button>
+    <button role="tab" data-tab="thesis">Thesis</button>
+    <button role="tab" data-tab="best">Best trades</button>
+    <button role="tab" data-tab="charts">Charts</button>
+    <button role="tab" data-tab="allocation">Allocation</button>
+  </nav>
+
+  <section id="log" role="tabpanel"></section>
+  <section id="thesis" role="tabpanel" hidden>
+    <form id="thesisform">
+      <div class="bar"><label>Stock <input id="tticker" list="tickers" size="10" autocomplete="off" spellcheck="false" placeholder="AAPL"></label>
+        <datalist id="tickers"></datalist><span id="tinfo" class="muted"></span></div>
+      <textarea id="ttext" rows="5" aria-label="Thesis" placeholder="Why you own it, or might buy it. What would change your mind?"></textarea>
+      <div class="bar"><button class="primary">Save thesis</button><span id="tmsg" role="status"></span></div>
+    </form>
+    <div id="thesislist"></div>
+  </section>
+  <section id="best" role="tabpanel" hidden></section>
+  <section id="charts" role="tabpanel" hidden>
+    <div class="bar">
+      <div id="ranges" class="seg" role="group" aria-label="Chart range"></div>
+      <label class="check"><input type="checkbox" id="closed"> Include stocks I've sold</label>
+      <span class="legend"><i class="dot buy"></i>Buy or cover <i class="dot sell"></i>Sell or short <i class="dash"></i>Average cost</span>
+    </div>
+    <div id="chartgrid"></div>
+  </section>
+  <section id="allocation" role="tabpanel" hidden></section>
+</main>
+
+<dialog id="edit">
+  <form method="dialog">
+    <h2>Edit trade</h2>
+    <div class="fields">
+      <label>Side <select name="side"><option>buy</option><option>sell</option><option>short</option><option>cover</option></select></label>
+      <label>Ticker <input name="ticker" required></label>
+      <label>Shares <input name="qty" type="number" step="any" min="0" required></label>
+      <label>Price <input name="price" type="number" step="any" min="0" required></label>
+      <label>Fee <input name="fee" type="number" step="any" min="0" required></label>
+      <label>Time <input name="ts" type="datetime-local" required></label>
+      <label class="wide">Note <input name="note"></label>
+    </div>
+    <p class="error" role="alert"></p>
+    <div class="actions"><button type="button" data-act="cancel">Cancel</button>
+      <button class="primary" value="save">Save</button></div>
+  </form>
+</dialog>
+<div id="tip" hidden></div>
+<script src="app.js"></script>
+</body>
+</html>

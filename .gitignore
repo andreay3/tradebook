@@ -1,0 +1,15 @@
+# Personal data: never commit trades, theses, groups, backups or brokerage exports
+data/
+*.db
+*.db-*
+*.sqlite*
+*.csv
+*.xls*
+
+# Private notes for Claude Code
+CLAUDE.md
+.claude/
+
+__pycache__/
+*.pyc
+.venv/
